@@ -29,7 +29,16 @@ jobs:
       - name: Install Edge-TTS
         run: pip install --quiet --upgrade edge-tts requests
 
+      - name: Restore completed chunk cache (resume support)
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/kj_chunk_cache
+          key: mp3-chunks-${{ github.run_id }}
+          restore-keys: |
+            mp3-chunks-
+
       - name: Generate MP3 from queued chapter text
+        id: gen_mp3
         env:
           PAYLOAD_JSON: ${{ toJson(github.event.client_payload) }}
           CALLBACK_SECRET: ${{ secrets.AUDIO_CALLBACK_SECRET }}
@@ -39,7 +48,7 @@ jobs:
           PYTHONUNBUFFERED: "1"
         run: |
           python -u - <<'PY'
-          import os, re, json, shutil, subprocess, tempfile, asyncio, requests, edge_tts
+          import os, re, json, hashlib, shutil, subprocess, tempfile, asyncio, requests, edge_tts
 
           payload = json.loads(os.environ["PAYLOAD_JSON"])
           secret = os.environ["CALLBACK_SECRET"].strip()
@@ -158,19 +167,33 @@ jobs:
               except Exception as fb_err:
                   raise RuntimeError(f"chunk {c_idx}/{total} failed (direct: {last_err}; fallback: {fb_err})")
 
+          CACHE_DIR = "/tmp/kj_chunk_cache"
+          os.makedirs(CACHE_DIR, exist_ok=True)
+
           async def synth_chapter(ch_num, text, out_path):
               chunks = split_text_chunks(text, max_chars=650)
               state = {"direct_fails": 0, "prefer_render": False}
-              print(f"  [Ch.{ch_num}] {len(text)} chars -> {len(chunks)} chunks (sequential, anti-rate-limit)", flush=True)
-              with tempfile.TemporaryDirectory() as tmpdir:
-                  chunk_paths = [os.path.join(tmpdir, f"part_{i:04d}.mp3") for i in range(len(chunks))]
-                  # Chạy TUẦN TỰ từng đoạn để tránh Microsoft khóa/bóp IP GitHub Actions
-                  for i, c_txt in enumerate(chunks):
-                      await synth_one_chunk(ch_num, i + 1, len(chunks), c_txt, chunk_paths[i], state)
-                      if i + 1 < len(chunks):
-                          await asyncio.sleep(0.8)
+              print(f"  [Ch.{ch_num}] {len(text)} chars -> {len(chunks)} chunks (sequential + resume cache)", flush=True)
+              chunk_paths = []
+              resumed_count = 0
+              for i, c_txt in enumerate(chunks):
+                  ckey = hashlib.sha256(f"{voice}|{rate}|{c_txt}".encode("utf-8")).hexdigest()[:24]
+                  cpath = os.path.join(CACHE_DIR, f"{ckey}.mp3")
+                  chunk_paths.append(cpath)
+                  if os.path.exists(cpath) and os.path.getsize(cpath) > 256:
+                      resumed_count += 1
+                      print(f"  [Ch.{ch_num}] chunk {i+1}/{len(chunks)} RESUMED from cache ({os.path.getsize(cpath)}B)", flush=True)
+                      continue
+                  await synth_one_chunk(ch_num, i + 1, len(chunks), c_txt, cpath, state)
+                  if i + 1 < len(chunks):
+                      await asyncio.sleep(0.3)
 
+              if resumed_count:
+                  print(f"  [Ch.{ch_num}] Skipped {resumed_count}/{len(chunks)} already-generated chunks!", flush=True)
+
+              with tempfile.TemporaryDirectory() as tmpdir:
                   ffmpeg_bin = shutil.which("ffmpeg")
+                  merged_ok = False
                   if ffmpeg_bin and len(chunk_paths) > 1:
                       list_file = os.path.join(tmpdir, "concat.txt")
                       with open(list_file, "w", encoding="utf-8") as lf:
@@ -183,14 +206,23 @@ jobs:
                           text=True,
                       )
                       if proc.returncode == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 1024:
-                          return
+                          merged_ok = True
 
-                  with open(out_path, "wb") as out_f:
-                      for cp in chunk_paths:
-                          with open(cp, "rb") as in_f:
-                              shutil.copyfileobj(in_f, out_f)
+                  if not merged_ok:
+                      with open(out_path, "wb") as out_f:
+                          for cp in chunk_paths:
+                              with open(cp, "rb") as in_f:
+                                  shutil.copyfileobj(in_f, out_f)
                   if not os.path.exists(out_path) or os.path.getsize(out_path) <= 1024:
                       raise RuntimeError("MP3 output too small")
+
+              # Dọn cache các đoạn đã ghép xong thành file MP3 hoàn chỉnh
+              for cp in chunk_paths:
+                  try:
+                      if os.path.exists(cp):
+                          os.remove(cp)
+                  except OSError:
+                      pass
 
           os.makedirs("audio", exist_ok=True)
           results = []
@@ -252,6 +284,13 @@ jobs:
               json.dump({"results": results, "failures": failures}, f)
           print(f"Summary: {len(results)} succeeded, {len(failures)} failed", flush=True)
           PY
+
+      - name: Save partial chunk cache for next resume
+        if: always() && steps.gen_mp3.outcome != 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: /tmp/kj_chunk_cache
+          key: mp3-chunks-${{ github.run_id }}
 
       - name: Commit & push MP3
         run: |
