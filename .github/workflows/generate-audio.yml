@@ -14,7 +14,7 @@ concurrency:
 jobs:
   build-mp3:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 90
     steps:
       - name: Checkout audio repo
         uses: actions/checkout@v4
