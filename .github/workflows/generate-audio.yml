@@ -1,1 +1,135 @@
+name: Auto Generate Chapter MP3
+
+on:
+  repository_dispatch:
+    types: [generate_mp3]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: audio-mp3-builder
+  cancel-in-progress: false
+
+jobs:
+  build-mp3:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout audio repo
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Edge-TTS
+        run: pip install --quiet edge-tts requests
+
+      - name: Generate MP3 from queued chapter text
+        env:
+          PAYLOAD_JSON: ${{ toJson(github.event.client_payload) }}
+          CALLBACK_SECRET: ${{ secrets.AUDIO_CALLBACK_SECRET }}
+          REPO_FULL: ${{ github.repository }}
+          DEFAULT_VOICE: "vi-VN-HoaiMyNeural"
+          DEFAULT_RATE: "+0%"
+        run: |
+          python - <<'PY'
+          import os, re, json, asyncio, requests, edge_tts
+
+          payload = json.loads(os.environ["PAYLOAD_JSON"])
+          secret = os.environ["CALLBACK_SECRET"].strip()
+          repo_full = os.environ["REPO_FULL"].strip()
+          story_tab = str(payload.get("storyTab", "")).strip()
+          chapter_num = str(payload.get("chapterNum", "")).strip()
+          job_id = str(payload.get("jobId", "")).strip()
+          callback_url = str(payload.get("callbackUrl", "")).strip()
+          voice = str(payload.get("voice") or os.environ["DEFAULT_VOICE"]).strip()
+          rate = str(payload.get("rate") or os.environ["DEFAULT_RATE"]).strip()
+          hash_name = re.sub(r"[^a-zA-Z0-9_-]", "", str(payload.get("hashName", "")))
+          old_path = str(payload.get("oldPath", "")).strip()
+
+          if not hash_name:
+              raise SystemExit("Missing hashName")
+          if not callback_url.startswith(("https://script.google.com/", "https://script.googleusercontent.com/")):
+              raise SystemExit("Invalid callbackUrl origin")
+
+          # 1. Lấy nội dung chương từ cache bảo mật của Google Apps Script (không bao giờ lưu text trên GitHub công khai)
+          resp = requests.get(
+              callback_url,
+              params={"action": "get_audio_text", "jobId": job_id, "token": secret},
+              timeout=45,
+          )
+          resp.raise_for_status()
+          data = resp.json()
+          if not data.get("ok") or not data.get("text"):
+              raise SystemExit(f"Failed to fetch chapter text: {data}")
+
+          text = str(data["text"]).strip()
+          os.makedirs("audio", exist_ok=True)
+          out_path = f"audio/{hash_name}.mp3"
+
+          # 2. Tạo file MP3 bằng Edge-TTS (tự thử lại tối đa 3 lần nếu Microsoft tạm lỗi)
+          async def synthesize():
+              last_err = None
+              for attempt in range(3):
+                  try:
+                      comm = edge_tts.Communicate(text=text, voice=voice, rate=rate)
+                      await comm.save(out_path)
+                      if os.path.getsize(out_path) > 1024:
+                          return
+                      raise RuntimeError("MP3 output too small")
+                  except Exception as e:
+                      last_err = e
+                      await asyncio.sleep(2 * (attempt + 1))
+              raise last_err
+
+          asyncio.run(synthesize())
+
+          # 3. Xóa file MP3 cũ của chương này (nếu cập nhật lại chương) để repo luôn gọn
+          if old_path and old_path.startswith("audio/") and old_path.endswith(".mp3") and old_path != out_path:
+              if os.path.exists(old_path):
+                  os.remove(old_path)
+
+          # 4. Lưu thông tin kết quả cho bước push & callback
+          audio_url = f"https://cdn.jsdelivr.net/gh/{repo_full}@main/{out_path}"
+          with open("/tmp/audio_meta.json", "w", encoding="utf-8") as f:
+              json.dump({
+                  "secret": secret,
+                  "storyTab": story_tab,
+                  "chapterNum": chapter_num,
+                  "audioUrl": audio_url,
+                  "audioPath": out_path,
+                  "callbackUrl": callback_url,
+              }, f)
+          print(f"Generated {out_path} ({os.path.getsize(out_path)} bytes) -> {audio_url}")
+          PY
+
+      - name: Commit & push MP3
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add -A audio/
+          if git diff --cached --quiet; then
+            echo "No audio changes to commit."
+          else
+            git commit -m "chore(audio): update chapter mp3"
+            git pull --rebase origin main || true
+            git push origin HEAD:main
+          fi
+
+      - name: Send AudioUrl back to Google Sheet
+        run: |
+          python - <<'PY'
+          import json, requests
+          with open("/tmp/audio_meta.json", "r", encoding="utf-8") as f:
+              meta = json.load(f)
+          cb_url = meta.pop("callbackUrl")
+          r = requests.post(cb_url, json=meta, timeout=45)
+          print("Callback status:", r.status_code, r.text[:200])
+          r.raise_for_status()
+          PY
 
