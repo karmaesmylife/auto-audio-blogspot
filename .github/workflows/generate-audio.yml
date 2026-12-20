@@ -8,7 +8,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: audio-mp3-builder
+  group: audio-${{ github.event.client_payload.hashName || github.run_id }}
   cancel-in-progress: false
 
 jobs:
@@ -159,7 +159,7 @@ jobs:
               sub_chunks = split_text_chunks(clean_txt, max_chars=250)
               part_bytes = []
               for s_idx, s_txt in enumerate(sub_chunks, start=1):
-                  label = f"[Ch.{ch_num}] chunk {c_idx}/{total} fallback sub {s_idx}/{len(sub_chunks)}"
+                  label = f"[Job {ch_num}] chunk {c_idx}/{total} fallback sub {s_idx}/{len(sub_chunks)}"
                   blob = fetch_render_piece(s_txt, label)
                   if blob is None and len(s_txt) > 120:
                       # Thử cắt nhỏ xuống <= 120 ký tự nếu đoạn dài bị Edge-TTS từ chối
@@ -177,12 +177,12 @@ jobs:
               with open(chunk_path, "wb") as f:
                   for b in part_bytes:
                       f.write(b)
-              print(f"  [Ch.{ch_num}] chunk {c_idx}/{total} OK via Render fallback ({os.path.getsize(chunk_path)}B)", flush=True)
+              print(f"  [Job {ch_num}] chunk {c_idx}/{total} OK via Render fallback ({os.path.getsize(chunk_path)}B)", flush=True)
 
           async def synth_one_chunk(ch_num, c_idx, total, chunk_text, chunk_path, state):
               clean_txt = sanitize_for_tts(chunk_text)
               if not has_spoken_chars(clean_txt):
-                  print(f"  [Ch.{ch_num}] chunk {c_idx}/{total} skipped (no spoken text)", flush=True)
+                  print(f"  [Job {ch_num}] chunk {c_idx}/{total} skipped (no spoken text)", flush=True)
                   with open(chunk_path, "wb") as f:
                       pass
                   return
@@ -194,17 +194,17 @@ jobs:
                           await asyncio.wait_for(comm.save(chunk_path), timeout=50)
                           if os.path.exists(chunk_path) and os.path.getsize(chunk_path) > 256:
                               state["direct_fails"] = 0
-                              print(f"  [Ch.{ch_num}] chunk {c_idx}/{total} OK ({os.path.getsize(chunk_path)}B)", flush=True)
+                              print(f"  [Job {ch_num}] chunk {c_idx}/{total} OK ({os.path.getsize(chunk_path)}B)", flush=True)
                               return
                           raise RuntimeError("empty chunk mp3")
                       except Exception as e:
                           last_err = e
-                          print(f"  [Ch.{ch_num}] chunk {c_idx}/{total} retry {attempt}/2 (len={len(clean_txt)}): {type(e).__name__}: {e}", flush=True)
+                          print(f"  [Job {ch_num}] chunk {c_idx}/{total} retry {attempt}/2 (len={len(clean_txt)}): {type(e).__name__}: {e}", flush=True)
                           await asyncio.sleep(2 * attempt)
                   state["direct_fails"] += 1
                   if state["direct_fails"] >= 2:
                       state["prefer_render"] = True
-                      print(f"  [Ch.{ch_num}] Microsoft đang bóp IP GitHub -> chuyển các đoạn còn lại sang Render fallback!", flush=True)
+                      print(f"  [Job {ch_num}] Microsoft đang bóp IP GitHub -> chuyển các đoạn còn lại sang Render fallback!", flush=True)
 
               # Tự chuyển sang server Render (IP khác, cùng giọng đọc)
               try:
@@ -219,7 +219,7 @@ jobs:
           async def synth_chapter(ch_num, text, out_path):
               chunks = split_text_chunks(text, max_chars=650)
               state = {"direct_fails": 0, "prefer_render": False}
-              print(f"  [Ch.{ch_num}] {len(text)} chars -> {len(chunks)} chunks (sequential + resume cache)", flush=True)
+              print(f"  [Job {ch_num}] {len(text)} chars -> {len(chunks)} chunks (sequential + resume cache)", flush=True)
               chunk_paths = []
               resumed_count = 0
               for i, c_txt in enumerate(chunks):
@@ -228,14 +228,14 @@ jobs:
                   chunk_paths.append(cpath)
                   if os.path.exists(cpath) and os.path.getsize(cpath) > 256:
                       resumed_count += 1
-                      print(f"  [Ch.{ch_num}] chunk {i+1}/{len(chunks)} RESUMED from cache ({os.path.getsize(cpath)}B)", flush=True)
+                      print(f"  [Job {ch_num}] chunk {i+1}/{len(chunks)} RESUMED from cache ({os.path.getsize(cpath)}B)", flush=True)
                       continue
                   await synth_one_chunk(ch_num, i + 1, len(chunks), c_txt, cpath, state)
                   if i + 1 < len(chunks):
                       await asyncio.sleep(0.3)
 
               if resumed_count:
-                  print(f"  [Ch.{ch_num}] Skipped {resumed_count}/{len(chunks)} already-generated chunks!", flush=True)
+                  print(f"  [Job {ch_num}] Skipped {resumed_count}/{len(chunks)} already-generated chunks!", flush=True)
 
               with tempfile.TemporaryDirectory() as tmpdir:
                   ffmpeg_bin = shutil.which("ffmpeg")
@@ -280,12 +280,12 @@ jobs:
               hash_name = re.sub(r"[^a-zA-Z0-9_-]", "", str(job.get("hashName", "")))
               old_path = str(job.get("oldPath", "")).strip()
 
-              if not chapter_num or not job_id or not hash_name:
+              if not job_id or not hash_name:
                   failures.append(f"job#{idx}: missing fields")
                   continue
 
               try:
-                  print(f"[{idx}/{len(raw_jobs)}] Fetching text for Ch.{chapter_num}...", flush=True)
+                  print(f"[{idx}/{len(raw_jobs)}] Fetching text...", flush=True)
                   resp = requests.get(
                       callback_url,
                       params={"action": "get_audio_text", "jobId": job_id, "token": secret},
@@ -299,31 +299,36 @@ jobs:
                   text = str(data["text"]).strip()
                   out_path = f"audio/{hash_name}.mp3"
 
-                  asyncio.run(synth_chapter(chapter_num, text, out_path))
+                  asyncio.run(synth_chapter(str(idx), text, out_path))
 
                   if old_path and old_path.startswith("audio/") and old_path.endswith(".mp3") and old_path != out_path:
                       if os.path.exists(old_path):
                           os.remove(old_path)
 
                   audio_url = f"https://cdn.jsdelivr.net/gh/{repo_full}@main/{out_path}"
-                  results.append({
+                  cb_meta = {
                       "secret": secret,
-                      "storyTab": story_tab,
-                      "chapterNum": chapter_num,
+                      "jobId": job_id,
                       "audioUrl": audio_url,
                       "audioPath": out_path,
                       "callbackUrl": callback_url,
                       "skipTocRefresh": True,
-                  })
-                  print(f"[{idx}/{len(raw_jobs)}] OK Ch.{chapter_num} -> {out_path} ({os.path.getsize(out_path)} bytes)", flush=True)
+                  }
+                  # Tương thích ngược nếu payload cũ vẫn gửi storyTab/chapterNum
+                  if story_tab:
+                      cb_meta["storyTab"] = story_tab
+                  if chapter_num:
+                      cb_meta["chapterNum"] = chapter_num
+                  results.append(cb_meta)
+                  print(f"[{idx}/{len(raw_jobs)}] OK -> {out_path} ({os.path.getsize(out_path)} bytes)", flush=True)
               except Exception as err:
-                  print(f"[{idx}/{len(raw_jobs)}] FAIL Ch.{chapter_num}: {err}", flush=True)
-                  failures.append(f"Ch.{chapter_num}: {err}")
+                  print(f"[{idx}/{len(raw_jobs)}] FAIL: {err}", flush=True)
+                  failures.append(f"job#{idx}: {err}")
 
           if not results:
               raise SystemExit("All audio jobs failed: " + "; ".join(failures))
 
-          # Chỉ làm mới trang Mục lục Blogger ở chương cuối cùng của đợt để tránh gọi API thừa
+          # Chỉ làm mới trang Mục lục Blogger ở mục cuối cùng của đợt để tránh gọi API thừa
           results[-1]["skipTocRefresh"] = False
 
           with open("/tmp/audio_meta_list.json", "w", encoding="utf-8") as f:
@@ -347,8 +352,20 @@ jobs:
             echo "No audio changes to commit."
           else
             git commit -m "chore(audio): update chapter mp3"
-            git pull --rebase origin main || true
-            git push origin HEAD:main
+            pushed=0
+            for attempt in 1 2 3 4 5; do
+              if git pull --rebase origin main && git push origin HEAD:main; then
+                pushed=1
+                break
+              fi
+              git rebase --abort || true
+              echo "Push conflict (attempt $attempt/5), retrying..."
+              sleep $((attempt * 3))
+            done
+            if [ "$pushed" -ne 1 ]; then
+              echo "Failed to push audio changes after 5 attempts."
+              exit 1
+            fi
           fi
 
       - name: Send AudioUrl back to Google Sheet
@@ -362,14 +379,14 @@ jobs:
           results = bundle.get("results", [])
           failures = bundle.get("failures", [])
           cb_errors = []
-          for meta in results:
+          for i, meta in enumerate(results, start=1):
               cb_url = meta.pop("callbackUrl")
               try:
                   r = requests.post(cb_url, json=meta, timeout=45)
-                  print(f"Callback Ch.{meta.get('chapterNum')}:", r.status_code, r.text[:160], flush=True)
+                  print(f"Callback #{i}:", r.status_code, r.text[:160], flush=True)
                   r.raise_for_status()
               except Exception as e:
-                  cb_errors.append(f"Ch.{meta.get('chapterNum')}: {e}")
+                  cb_errors.append(f"job#{i}: {e}")
           if failures:
               print("Generation failures:", failures, flush=True)
           if cb_errors:
