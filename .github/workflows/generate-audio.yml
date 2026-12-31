@@ -8,7 +8,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: audio-${{ github.event.client_payload.hashName || github.run_id }}
+  group: kj-auto-audio
   cancel-in-progress: false
 
 jobs:
@@ -48,7 +48,7 @@ jobs:
           PYTHONUNBUFFERED: "1"
         run: |
           python -u - <<'PY'
-          import os, re, json, hashlib, shutil, subprocess, tempfile, asyncio, requests, edge_tts
+          import os, re, json, time, hashlib, shutil, subprocess, tempfile, asyncio, requests, edge_tts
 
           payload = json.loads(os.environ["PAYLOAD_JSON"])
           secret = os.environ["CALLBACK_SECRET"].strip()
@@ -132,7 +132,6 @@ jobs:
           RENDER_TTS_FALLBACK = "https://edge-tts-novel.onrender.com/"
 
           def fetch_render_piece(s_txt, label):
-              last_err = None
               for attempt in range(1, 6):
                   try:
                       r = requests.post(
@@ -144,10 +143,8 @@ jobs:
                           return r.content
                       raise RuntimeError(f"HTTP {r.status_code} len={len(r.content)}")
                   except Exception as e:
-                      last_err = e
                       print(f"  {label} retry {attempt}/5 (len={len(s_txt)}): {e}", flush=True)
-                      import time as _t
-                      _t.sleep(min(10, 2 * attempt))
+                      time.sleep(min(10, 2 * attempt))
               return None
 
           def synth_chunk_via_render(ch_num, c_idx, total, chunk_text, chunk_path):
@@ -270,6 +267,47 @@ jobs:
                   except OSError:
                       pass
 
+          NON_RETRYABLE_GET_ERRORS = {
+              "unauthorized",
+              "missing_job_id",
+              "job_not_found_or_expired",
+              "bad_meta",
+              "chunk_missing",
+          }
+
+          def fetch_chapter_text_with_retry(job_id, max_attempts=5):
+              last_err = None
+              for attempt in range(1, max_attempts + 1):
+                  try:
+                      resp = requests.get(
+                          callback_url,
+                          params={"action": "get_audio_text", "jobId": job_id, "token": secret},
+                          timeout=45,
+                      )
+                      if resp.status_code == 429 or resp.status_code >= 500:
+                          raise RuntimeError(f"HTTP {resp.status_code}")
+                      resp.raise_for_status()
+                      try:
+                          data = resp.json()
+                      except ValueError as je:
+                          raise RuntimeError(f"Non-JSON response (có thể HTML lỗi tạm từ Google): {je}")
+                      txt = str(data.get("text") or "").strip()
+                      if data.get("ok") is True and txt:
+                          return txt
+                      err_code = str(data.get("error") or "unknown")
+                      if err_code in NON_RETRYABLE_GET_ERRORS:
+                          raise SystemError(f"non-retryable doGet error: {err_code}")
+                      raise RuntimeError(f"fetch failed: {data}")
+                  except SystemError:
+                      raise
+                  except Exception as e:
+                      last_err = e
+                      if attempt < max_attempts:
+                          wait_s = min(25, 3 * attempt)
+                          print(f"  doGet retry {attempt}/{max_attempts} after {wait_s}s: {e}", flush=True)
+                          time.sleep(wait_s)
+              raise RuntimeError(f"doGet failed after {max_attempts} attempts: {last_err}")
+
           os.makedirs("audio", exist_ok=True)
           results = []
           failures = []
@@ -286,17 +324,7 @@ jobs:
 
               try:
                   print(f"[{idx}/{len(raw_jobs)}] Fetching text...", flush=True)
-                  resp = requests.get(
-                      callback_url,
-                      params={"action": "get_audio_text", "jobId": job_id, "token": secret},
-                      timeout=45,
-                  )
-                  resp.raise_for_status()
-                  data = resp.json()
-                  if not data.get("ok") or not data.get("text"):
-                      raise RuntimeError(f"fetch failed: {data}")
-
-                  text = str(data["text"]).strip()
+                  text = fetch_chapter_text_with_retry(job_id)
                   out_path = f"audio/{hash_name}.mp3"
 
                   asyncio.run(synth_chapter(str(idx), text, out_path))
@@ -325,6 +353,11 @@ jobs:
                   print(f"[{idx}/{len(raw_jobs)}] FAIL: {err}", flush=True)
                   failures.append(f"job#{idx}: {err}")
 
+          gh_out = os.environ.get("GITHUB_OUTPUT", "")
+          if gh_out:
+              with open(gh_out, "a", encoding="utf-8") as outf:
+                  outf.write(f"has_failures={'true' if failures else 'false'}\n")
+
           if not results:
               raise SystemExit("All audio jobs failed: " + "; ".join(failures))
 
@@ -337,7 +370,7 @@ jobs:
           PY
 
       - name: Save partial chunk cache for next resume
-        if: always() && steps.gen_mp3.outcome != 'success'
+        if: always() && (steps.gen_mp3.outcome != 'success' || steps.gen_mp3.outputs.has_failures == 'true')
         uses: actions/cache/save@v4
         with:
           path: /tmp/kj_chunk_cache
@@ -354,13 +387,13 @@ jobs:
             git commit -m "chore(audio): update chapter mp3"
             pushed=0
             for attempt in 1 2 3 4 5; do
-              if git pull --rebase origin main && git push origin HEAD:main; then
+              if git fetch origin main && git rebase origin/main && git push origin HEAD:main; then
                 pushed=1
                 break
               fi
-              git rebase --abort || true
-              echo "Push conflict (attempt $attempt/5), retrying..."
-              sleep $((attempt * 3))
+              git rebase --abort 2>/dev/null || true
+              echo "Push/rebase conflict (attempt $attempt/5), retrying..."
+              sleep $((attempt * 4))
             done
             if [ "$pushed" -ne 1 ]; then
               echo "Failed to push audio changes after 5 attempts."
@@ -373,22 +406,78 @@ jobs:
           PYTHONUNBUFFERED: "1"
         run: |
           python -u - <<'PY'
-          import json, requests
+          import json, time, requests
+
+          NON_RETRYABLE_POST_ERRORS = {"unauthorized", "invalid_json", "sheet_not_found"}
+
+          def post_callback_with_retry(cb_url, meta, idx, max_attempts=6):
+              saw_read_timeout = False
+              last_err = None
+              for attempt in range(1, max_attempts + 1):
+                  try:
+                      r = requests.post(cb_url, json=meta, timeout=60)
+                      snippet = r.text[:200]
+                      print(f"Callback #{idx} (attempt {attempt}/{max_attempts}): HTTP {r.status_code} {snippet}", flush=True)
+                      if r.status_code == 429 or r.status_code >= 500:
+                          raise RuntimeError(f"HTTP {r.status_code}")
+                      r.raise_for_status()
+                      try:
+                          data = r.json()
+                      except ValueError as je:
+                          raise RuntimeError(f"Non-JSON response: {je}")
+
+                      if data.get("ok") is True:
+                          if int(data.get("updatedRows") or 0) == 0:
+                              print(f"::warning::Callback #{idx} returned ok=true but updatedRows=0 (không khớp số chương trên Sheet).", flush=True)
+                          return
+
+                      err_code = str(data.get("error") or "unknown")
+                      if err_code == "busy_retry":
+                          wait_s = min(35, 10 + 5 * attempt)
+                          last_err = err_code
+                          if attempt < max_attempts:
+                              print(f"  Apps Script đang bận khóa (busy_retry), đợi {wait_s}s rồi thử lại...", flush=True)
+                              time.sleep(wait_s)
+                              continue
+                          raise RuntimeError(f"busy_retry exhausted after {max_attempts} attempts")
+
+                      if err_code == "invalid_payload" and saw_read_timeout:
+                          print(f"::warning::Callback #{idx} trả invalid_payload sau lần ReadTimeout trước đó — có thể lượt trước đã ghi thành công và xóa cbmeta rồi, hãy kiểm tra cột H.", flush=True)
+                          return
+
+                      if err_code in NON_RETRYABLE_POST_ERRORS or err_code == "invalid_payload":
+                          raise SystemError(f"non-retryable doPost error: {err_code}")
+
+                      raise RuntimeError(f"doPost error: {data}")
+                  except SystemError:
+                      raise
+                  except requests.exceptions.ReadTimeout as e:
+                      saw_read_timeout = True
+                      last_err = e
+                  except Exception as e:
+                      last_err = e
+
+                  if attempt < max_attempts:
+                      wait_s = min(30, 4 * attempt)
+                      print(f"  doPost retry {attempt}/{max_attempts} after {wait_s}s: {last_err}", flush=True)
+                      time.sleep(wait_s)
+              raise RuntimeError(f"doPost failed after {max_attempts} attempts: {last_err}")
+
           with open("/tmp/audio_meta_list.json", "r", encoding="utf-8") as f:
               bundle = json.load(f)
           results = bundle.get("results", [])
           failures = bundle.get("failures", [])
           cb_errors = []
+
           for i, meta in enumerate(results, start=1):
               cb_url = meta.pop("callbackUrl")
               try:
-                  r = requests.post(cb_url, json=meta, timeout=45)
-                  print(f"Callback #{i}:", r.status_code, r.text[:160], flush=True)
-                  r.raise_for_status()
+                  post_callback_with_retry(cb_url, meta, i)
               except Exception as e:
                   cb_errors.append(f"job#{i}: {e}")
+
           if failures:
-              print("Generation failures:", failures, flush=True)
+              print(f"::warning::Generation failures ({len(failures)}): {failures}", flush=True)
           if cb_errors:
               raise SystemExit("Callback errors: " + "; ".join(cb_errors))
           PY
